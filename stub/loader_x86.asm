@@ -13,6 +13,7 @@ BITS 32
 HASH_GETPROCADDRESS equ 0xcf31bb1f
 HASH_LOADLIBRARYA   equ 0x5fbff0fb
 HASH_VIRTUALALLOC   equ 0x382c0f97
+HASH_TLSALLOC      equ 0x8bf55163
 
     ; 入口：find_export 在文件前部，必须保证偏移 0 处是真正入口
     jmp   start
@@ -97,9 +98,11 @@ find_export:
 ; 入口
 ; ---------------------------------------------------------------------------
 start:
-    ; ==== 0. 忽略运行时参数：x86 包装模式统一用实例块里的命令行 ====
-    ; （runtime 参数是宿主 runshc32.exe 的命令行，目标程序会把它当成自己的 argv）
-    xor  esi, esi
+    ; ==== 0. 运行时参数 ====
+    ; 解码桩（dec_b64_lznt1_x86）会先把 lpParameter（UTF-16LE 参数串指针，可能为 0）
+    ; 放入 esi 再 call 进来；这里不再清零 esi，由第 3 步做有效性校验
+    ; （上限 2048 字符 + 可打印字符检查），非法则回退嵌入块。
+    ; esi 会被 1/2 步保留到第 3 步使用。
 
     ; ==== 1. 定位实例参数块 ====
     call lbl
@@ -115,7 +118,7 @@ lbl:
     mov   edx, [fs:0x30]          ; PEB
     mov   edx, [edx + 0x10]       ; ProcessParameters
 
-    ; CommandLine：优先运行时参数，否则回退到嵌入块
+    ; CommandLine: runtime args first, else embedded
     test  esi, esi
     jz    .use_embedded_cmd
     mov   edi, esi
@@ -127,9 +130,9 @@ lbl:
 .cmdlen_done:
     sub   edi, esi
     jz    .use_embedded_cmd
-    mov   [edx + 0x44], esi       ; Buffer
-    mov   [edx + 0x40], di        ; Length
-    mov   [edx + 0x42], di        ; MaximumLength
+    mov   [edx + 0x44], esi
+    mov   [edx + 0x40], di
+    mov   [edx + 0x42], di
     jmp   .cmd_done
 .use_embedded_cmd:
     test  eax, eax
@@ -383,6 +386,8 @@ lbl:
     mov   eax, [ebx + 0]
     mov   [edi + 0x34], eax       ; page RVA
     mov   esi, [ebx + 4]          ; block size
+    test  esi, esi
+    jz    .reloc_done             ; 块大小 0 → 否则 esi==ebx 死循环
     lea   esi, [ebx + esi]        ; block end
     lea   eax, [ebx + 8]          ; 条目指针
 .reloc_ent:
@@ -472,12 +477,93 @@ lbl:
     jmp   .imp_dll
 .imp_done:
 
-    ; ==== 12. 执行 TLS 回调（DLL_PROCESS_ATTACH） ====
+    ; ==== 12. 执行 TLS 初始化 + 回调（DLL_PROCESS_ATTACH） ====
     mov   eax, [edi + 0x28]       ; optional header
     mov   ebx, [eax + 0xA8]       ; TLS dir VA (PE32 DataDirectory[9])
     test  ebx, ebx
     jz    .tls_done
     add   ebx, [edi + 0x2C]       ; TLS 目录实际地址
+    ; ---- 12a. TLS 初始化（TlsAlloc / 模板 / TEB 槽位）----
+    ; PE32 TLS 目录: StartAddressOfRawData +0, EndAddressOfRawData +4,
+    ;                AddressOfIndex +8, AddressOfCallBacks +0xC, SizeOfZeroFill +0x10
+    ; 局部帧（低→高）: [esp+0]=tlsdir, [esp+4]=total, [esp+8]=index, [esp+0xC]=datablk
+    ; 注意：ebx 就是 TLS 目录，.tls_cb 还要用（[ebx+0x0C] AddressOfCallBacks），
+    ; 所以不能 push/pop ebx；局部变量直接放在 esp 上，用完即回收。
+    sub   esp, 16                 ; [esp+0]=tlsdir, [esp+4]=total, [esp+8]=index, [esp+0xC]=datablk
+    mov   [esp + 0], ebx          ; 保存 TLS 目录指针
+    mov   dword [esp + 8], -1     ; index = -1（未分配）
+    mov   dword [esp + 0xC], 0    ; datablk = NULL
+    mov   eax, [ebx + 4]          ; EndAddressOfRawData
+    sub   eax, [ebx + 0]          ; - StartAddressOfRawData = 模板长度
+    jb    .tls_skip               ; end < start（异常）→ 只跑回调
+    add   eax, [ebx + 0x10]       ; + SizeOfZeroFill
+    jz    .tls_skip               ; 无数据 → 只跑回调
+    mov   [esp + 4], eax          ; total
+
+    ; ---- TlsAlloc()：先解析函数地址，再 call ----
+    mov   edx, ebp
+    mov   ecx, HASH_TLSALLOC
+    call  find_export
+    test  eax, eax
+    jz    .tls_skip               ; 解析失败 → 只跑回调
+    call  eax                     ; TlsAlloc() → eax = index
+    cmp   eax, 0xFFFFFFFF         ; TLS_OUT_OF_INDEXES
+    je    .tls_skip
+    cmp   eax, 64                 ; TEB 数组容量 64，越界就不写
+    jae   .tls_skip
+    mov   ecx, [esp]              ; TLS 目录指针
+    mov   edx, [ecx + 8]          ; AddressOfIndex（重定位后为实际地址）
+    test  edx, edx
+    jz    .tls_skip               ; 没有 index 槽 → 只跑回调
+    mov   [edx], eax              ; *AddressOfIndex = index
+    mov   [esp + 8], eax          ; index
+
+    ; ---- VirtualAlloc(total, RW) 并拷贝模板 ----
+    push  4                       ; PAGE_READWRITE
+    push  0x3000                  ; MEM_RESERVE|MEM_COMMIT
+    push  dword [esp + 12]        ; total（前面已 push 2 次，故 +8）
+    push  0                       ; lpAddress
+    call  dword [edi + 0x08]      ; VirtualAlloc（stdcall，自清 16）
+    test  eax, eax
+    jz    .tls_skip               ; 分配失败 → 只跑回调
+    mov   [esp + 0xC], eax        ; datablk
+    ; 拷贝模板：长度 = End - Start（不含 SizeOfZeroFill）
+    mov   ecx, [esp]              ; TLS 目录
+    mov   edx, [ecx + 4]          ; EndAddressOfRawData
+    sub   edx, [ecx + 0]          ; - StartAddressOfRawData = 模板字节数
+    jbe   .tls_set_teb            ; 模板为空 → 只写 TEB
+    push  edx                     ; len
+    push  eax                     ; dst = datablk
+    push  dword [ecx + 0]         ; src = StartAddressOfRawData
+    call  .tls_copy
+
+.tls_set_teb:
+    ; ---- TEB->ThreadLocalStoragePointer[index] = datablk ----
+    mov   edx, [esp + 8]          ; index
+    cmp   edx, 64
+    jae   .tls_skip
+    mov   eax, [fs:0x2C]          ; ThreadLocalStoragePointer
+    test  eax, eax
+    jz    .tls_skip
+    mov   ecx, [esp + 0xC]        ; datablk
+    mov   [eax + edx * 4], ecx    ; x86 槽位为 4 字节
+.tls_skip:
+    add   esp, 16                 ; 回收局部帧（ebx 保持 = TLS 目录）
+    jmp   .tls_cb
+.tls_copy:
+    ; 内部调用: [esp+4]=src, [esp+8]=dst, [esp+12]=len（ret 12 清参）
+    push  esi
+    push  edi
+    mov   edi, [esp + 16]         ; dst
+    mov   esi, [esp + 12]         ; src
+    mov   ecx, [esp + 20]         ; len
+    cld
+    rep   movsb
+    pop   edi
+    pop   esi
+    ret   12
+.tls_cb:
+
     mov   esi, [ebx + 0x0C]       ; AddressOfCallBacks（重定位后已是实际地址）
     test  esi, esi
     jz    .tls_done
@@ -503,23 +589,26 @@ lbl:
     add   ebx, hk_data - .hk_pc
     lea   esi, [ebx + args_block - hk_data]     ; 实例参数块
     mov   [ebx + hk_api - hk_data], edi
-    lea   eax, [ebx + str_gmha - hk_data]
-    push  eax
-    push  dword [ebx + hk_k32 - hk_data]
-    call  dword [edi + 0x00]
-    test  eax, eax
-    jz    .hk_no_img
-    push  0
-    call  eax
-    mov   [ebx + hk_img - hk_data], eax
-.hk_no_img:
 
+    ; 先把 kernel32 真正装进 hk_k32（原来用 hk_k32=0 调 GetProcAddress，永远拿不到
+    ; GetModuleHandleA，hk_img 因此恒为 0）
     lea   eax, [ebx + str_k32 - hk_data]
     push  eax
     call  dword [edi + 0x04]            ; LoadLibraryA("kernel32.dll")
     test  eax, eax
     jz    .hk_done
     mov   [ebx + hk_k32 - hk_data], eax
+
+    lea   eax, [ebx + str_gmha - hk_data]
+    push  eax
+    push  dword [ebx + hk_k32 - hk_data]
+    call  dword [edi + 0x00]            ; GetProcAddress(k32,"GetModuleHandleA")
+    test  eax, eax
+    jz    .hk_no_img
+    push  0
+    call  eax                           ; GetModuleHandleA(NULL)（stdcall 自清栈）
+    mov   [ebx + hk_img - hk_data], eax
+.hk_no_img:
 
     movzx eax, word [esi + 0]
     movzx ecx, word [esi + 2]
@@ -567,6 +656,7 @@ lbl:
     call  dword [edi + 0x00]            ; GetProcAddress(k32,"GetUserDefaultUILanguage")
     test  eax, eax
     jz    .mui_enus
+    call  eax                           ; GetUserDefaultUILanguage() -> eax = LCID
     push  0
     push  85
     lea   ecx, [ebx + hk_lang - hk_data]
@@ -700,20 +790,21 @@ lbl:
     call  hk_streq
     test  eax, eax
     jz    .hk_next_thunk
-    mov   ecx, [ebx + hk_ft - hk_data]
-    lea   edx, [ebx + shim_lsw - hk_data]
-    mov   [ecx], edx
-    inc   dword [ebx + hk_cnt - hk_data]
-    jmp   .hk_next_thunk
     mov   ecx, esi
     lea   edx, [ebx + str_fmt - hk_data]
     call  hk_streq
     test  eax, eax
-    jz    .hk_next_thunk
+    jz    .hk_lsw_set
     cmp   dword [ebx + hk_fmt - hk_data], 0
     jz    .hk_next_thunk
     mov   ecx, [ebx + hk_ft - hk_data]
     lea   edx, [ebx + shim_fmt - hk_data]
+    mov   [ecx], edx
+    inc   dword [ebx + hk_cnt - hk_data]
+    jmp   .hk_next_thunk
+.hk_lsw_set:
+    mov   ecx, [ebx + hk_ft - hk_data]
+    lea   edx, [ebx + shim_lsw - hk_data]
     mov   [ecx], edx
     inc   dword [ebx + hk_cnt - hk_data]
     jmp   .hk_next_thunk

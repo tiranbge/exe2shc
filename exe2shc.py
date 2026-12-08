@@ -289,6 +289,44 @@ class Launcher
 %(body)s
     };
 
+    [System.Runtime.InteropServices.DllImport("shell32.dll", SetLastError = true)]
+    static extern IntPtr CommandLineToArgvW(
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)]
+        string lpCmdLine,
+        out int pNumArgs);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern IntPtr LocalFree(IntPtr hMem);
+
+    // 按 Windows 规则拆分命令行（等价 argv）：引号分组、"，" 交替写法都交给系统处理，
+    // 失败时退化为简单的空白切分。
+    static string[] SplitCommandLine(string cmd)
+    {
+        try
+        {
+            int n;
+            IntPtr p = CommandLineToArgvW(cmd, out n);
+            if (p != IntPtr.Zero)
+            {
+                try
+                {
+                    string[] result = new string[n];
+                    for (int i = 0; i < n; i++)
+                    {
+                        IntPtr sp = System.Runtime.InteropServices.Marshal.ReadIntPtr(
+                            p, i * IntPtr.Size);
+                        result[i] = System.Runtime.InteropServices.Marshal.PtrToStringUni(sp);
+                    }
+                    return result;
+                }
+                finally { LocalFree(p); }
+            }
+        }
+        catch { }
+        return cmd.Split(new char[] { ' ', '\t' },
+                         System.StringSplitOptions.RemoveEmptyEntries);
+    }
+
     static void Main(string[] args)
     {
         // 参数来源：宿主进程命令行（cl[0]=宿主exe, cl[1]=shellcode文件, cl[2..]=参数）
@@ -304,9 +342,11 @@ class Launcher
         if (string.IsNullOrEmpty(cmd))
             cmd = "%(default)s";   // 生成时嵌入的默认参数
 
-        // 目标 Main 的参数：没有命令行时给空数组而不是 null，
-        // 这样 Main(string[] args) 拿到的是 string[0]，不会空引用。
-        string[] passArgs = string.IsNullOrEmpty(cmd) ? new string[0] : new string[] { cmd };
+        // 目标 Main 的参数：把命令行按 Windows 规则拆成真正的 argv。
+        // 以前整段塞进 args[0]，多参数的 .NET CLI 工具会解析失败。
+        string[] passArgs = string.IsNullOrEmpty(cmd)
+            ? new string[0]
+            : SplitCommandLine(cmd);
 
         Assembly asm;
         try
@@ -540,6 +580,8 @@ def main(argv=None):
         extra = ["RUN_CONTAINER"]
         if not want:
             extra.append("B64_NO_COMPAT")
+        if b64pack.uses_msvcrt(data):
+            extra.append("B64_MSVCRT")
         stub = b64pack.assemble(b64pack.DEFAULT_ASM, False, extra)
         payload = b64pack.build(stub, cont, with_fnv=False)
         inst_block = b""

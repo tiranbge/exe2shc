@@ -28,7 +28,7 @@
 | +0x3C | bytes | Key[KeyLen] |
 | +0x3C+KeyLen | NSect × {u32 RVA, u32 DataOff, u32 RawSize} | 节表，DataOff 相对容器起点 |
 | 之后 | u32 CmdLen + UTF-16LE | 命令行块（CmdLen 为 0 时用内置 "X.exe"） |
-| 之后 | u32 ModPathLen + UTF-16LE | 原始 exe 全路径（0 = 不做路径兼容层） |
+| 之后 | u32 ModPathLen + UTF-16LE | 原始 exe 全路径，**长度含结尾 NUL**（0 = 不做路径兼容层） |
 | 之后 | u32 MuiTotal + N×(u32 len + UTF-16LE) | MUI 候选路径（打包机算好：`<dir>\zh-CN\<name>.mui`、`<dir>\en-US\<name>.mui`） |
 | 之后 | bytes | PE 头原文（HdrSize 字节，从文件偏移 0 开始整段拷贝） |
 | 之后 | bytes | 各节数据按节表顺序紧排，每节独立按 Key 循环 XOR |
@@ -120,6 +120,31 @@ COMPAT_IMPORTS = {GetModuleFileNameW, LoadStringW, FormatMessageW,
 - 体积：膨胀 1.250（base64 是 1.333）。本机实测：mimikatz 1,111,007 → **1,041,736**（−6.2%）、
   whoami 74,683 → **70,285**、tasklist 93,907 → **88,310**、comreg 7,263 → **6,976**。
 - 桩成本：+约 150 B 代码与 95 B 表（x64 桩 4,355 → 4,350 B 是因为删掉了 base64 的位累加逻辑，净持平）。
+
+### 1.1.1 命令行的来源与缓存同步
+
+`b64_fix_cmdline` 决定目标程序看到的 argv，顺序是：
+
+1. `lpParameter`（运行器经 `CreateThread` 传的 UTF-16LE 参数串）；
+   但它和宿主命令行的 `argv[1]` 完全相同时视为**运行器把 payload 路径当参数**了，丢弃；
+2. 打包时烘焙进容器的命令行；
+3. 仅 `ModPath`（补成带引号的程序名）。
+
+命令行一律写进自己 `VirtualAlloc` 的缓冲区再改 `PEB->ProcessParameters.CommandLine`，
+宿主原缓冲长度有限，就地覆盖会踩坏堆。
+
+改完 PEB 还要同步三处缓存，否则目标程序读到的仍是宿主命令行：
+
+| 缓存 | 为什么 |
+|---|---|
+| `kernelbase!GetCommandLineW` 的 `mov rax,[rip+disp]` 目标 | Win11 上该函数直接返回缓存变量，不读 PEB |
+| `msvcrt!_wcmdln` | MSVC/msvcrt 目标的 argv 来自这个私有缓存 |
+| `kernelbase!GetCommandLineA` 的 ANSI 缓冲 | mingw CRT 的 argv 从 ANSI 版取；要放得下才写 |
+
+最后一项对 UCRT 目标（`api-ms-win-crt-*`）没必要而且有害：
+`GetProcAddress(msvcrt, "_wcmdln")` 在那类进程里拿到的不是可写变量，强行写会 AV。
+因此 `pack_b64_lznt1.uses_msvcrt()` 会按导入表判断，命中才编进 `_wcmdln` 补丁
+（`-DB64_MSVCRT`）；`rs64` 这类 Rust 程序就属于必须裁掉的那类。
 
 ## 2. stub 侧（stub/dec_b64_lznt1.asm）
 

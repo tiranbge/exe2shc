@@ -111,6 +111,9 @@ python exe2shc.py payload.bin raw.bin --arch x64
 - 从**新线程**执行（桩内部会改当前线程的 TEB/TLS 状态并 `ExitProcess`，别占着宿主主线程）；
 - 参数通过线程的 `lpParameter` 传：指向 UTF-16LE 命令行的指针，`NULL` 表示用打包时的默认值。
   见 `runner.py` 里的 `CreateThread(..., lpParameter=cmdline_buf, ...)`。
+- 部分第三方运行器（如 `runshc64/32`）把 **payload 路径本身**当 `lpParameter` 传进来。
+  解码桩会拿它和宿主命令行的 `argv[1]` 比对，相同就丢弃并回退到打包时烘焙的命令行，
+  所以 `runshc64.exe whoami.bin` 不会把 `.bin` 路径塞进目标程序的 argv。
 
 `runshc64.exe` / `runshc32.exe` 是第三方运行器（hasherezade/runshc），**不在本仓库内**，
 需要时自行下载后放到仓库根目录；`runner.py` 是等价的简易实现，带 VEH/模块/线程诊断。
@@ -192,7 +195,8 @@ x64 / .NET / 裸 shellcode 链路在每次打包时用 nasm 现场汇编解密�
 - **TLS 只在当前线程建立**：桩不会为新线程复制 TLS 槽，依赖 `thread_local` 的目标需要自己处理；
 - **容器只回写 `[0, SizeOfHeaders)` 的 PE 头**：调试器/工具读镜像时看到的是被改过的头；
 - **x86 包装模式**里 `SysWOW64` → `System32` 的等长路径替换只覆盖常见程序（whoami/tasklist 等）；
-- **.NET 参数的通道是启动器**：直嵌模式下 `Main` 拿不到 argv；
+- **.NET 参数的通道是启动器**：直嵌模式下 `Main` 拿不到 argv；启动器用
+  `CommandLineToArgvW` 拆分命令行，引号分组与原生进程一致；
 - 产物按「当前进程内新建线程」设计，不要塞进已经跑着 CLR / 大量线程的宿主里。
 
 ## 回归测试

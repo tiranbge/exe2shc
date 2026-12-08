@@ -277,6 +277,8 @@ start:
     jae   .reloc_done
     mov   r11d, [r10 + 0]         ; page RVA
     mov   r8d,  [r10 + 4]         ; block size
+    test  r8d, r8d
+    jz    .reloc_done             ; size 0 = 终止块（否则死循环）
     lea   rcx, [r10 + 8]
     lea   r8,  [r10 + r8]         ; block end
 .reloc_ent:
@@ -382,6 +384,10 @@ start:
     ; --- __tls_index = index ---
     mov   r9, [rsp + 0x60]
     mov   r10, [r9 + 0x10]        ; AddressOfIndex（重定位后实际地址）
+    test  r10, r10
+    jz    .tls_cb                 ; 没有 AddressOfIndex 就没法告诉 CRT 用哪个槽
+    cmp   eax, 64                 ; TEB 数组容量 64，越界写入会踩坏宿主
+    jae   .tls_cb
     mov   [r10], eax
 
     ; --- 分配并拷贝 TLS 数据 ---
@@ -414,7 +420,11 @@ start:
     ; 直接写 TEB->ThreadLocalStoragePointer[index] = TLS 数据
     mov   rax, gs:[0x30]          ; TEB
     mov   rax, [rax + 0x58]       ; ThreadLocalStoragePointer (x64 +0x58)
+    test  rax, rax
+    jz    .tls_cb                 ; 宿主没建 TLS 数组，别写 NULL 页
     mov   rcx, [rsp + 0x68]       ; index
+    cmp   ecx, 64
+    jae   .tls_cb
     mov   rdx, [rsp + 0x70]       ; TLS 数据
     mov   [rax + rcx * 8], rdx
 
@@ -874,7 +884,7 @@ start:
     ; ==== 14. 跳转入口点 ====
     mov   rax, [rsp + 0x48]       ; EntryPoint RVA
     add   rax, rbp
-    add   rsp, 0xA8
+    add   rsp, 0xE8               ; 与 start: 的 sub rsp,0xE8 严格配平
     jmp   rax
 
 fail_late:

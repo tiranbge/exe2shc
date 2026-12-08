@@ -243,6 +243,15 @@ def imported_modules(pe: bytes, info=None) -> list:
     return out
 
 
+def uses_msvcrt(pe: bytes, info=None) -> bool:
+    """目标是否真的导入 msvcrt.dll。
+
+    只有 msvcrt 系 CRT 才需要 ``_wcmdln`` 缓存补丁；UCRT（api-ms-win-crt-*）
+    目标的 GetProcAddress(msvcrt, "_wcmdln") 拿到的不是可写变量，强行写会 AV。
+    """
+    return "msvcrt.dll" in {m.lower() for m in imported_modules(pe, info)}
+
+
 def needs_compat(pe: bytes, info=None) -> bool:
     """这个 exe 是否真的需要路径/MUI/消息表那套兜底。"""
     return bool(imported_names(pe, info) & COMPAT_IMPORTS)
